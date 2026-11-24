@@ -733,7 +733,6 @@ def show_query_dialog():
                 st.error("⚠️ Please provide your Name and a Description of the issue.")
             else:
                 try:
-                    # Save to CSV file
                     file_exists = os.path.isfile(QUERY_FILE)
                     
                     with open(QUERY_FILE, mode='a', newline='', encoding='utf-8') as f:
@@ -748,14 +747,13 @@ def show_query_dialog():
                     
                     st.success("✅ Query submitted successfully! The admin has been notified.")
                     st.balloons()
-                    # REMOVED time.sleep(2.5) to make it instant
                     st.rerun()
                 except Exception as e:
                     st.error(f"❌ Failed to save query. Error: {str(e)}")
 
 
 # ==================================================
-# LOAD HELPERS (INCREASED TTL to 3600 for speed)
+# LOAD HELPERS
 # ==================================================
 @st.cache_data(ttl=3600)
 def get_actual_sheets():
@@ -929,6 +927,153 @@ def build_monthly_summary(df, months_ahead=12, advance_days=DUE_DATE_ADVANCE_DAY
     return [summary[k] for k in sorted(summary.keys())]
 
 
+# ==================================================
+# NEW: MONTHLY EXPIRY REPORT HELPERS (merged SWPE + SWIN)
+# ==================================================
+def build_monthly_expiry_report(df, entity, months_ahead=12, advance_days=DUE_DATE_ADVANCE_DAYS):
+    """
+    Returns a DataFrame shaped like the requested export:
+      Status | Serial No. | Entity | Expiry Type | Vehicle No | Vehicle Name
+             | Expiry Date | Due Date | Day Left
+    One row per (vehicle, document) pair whose Due Date falls in [today, today+months_ahead].
+    """
+    today = pd.Timestamp.today().normalize()
+    cutoff = today + pd.DateOffset(months=months_ahead)
+    rows = []
+
+    veh_col  = df.columns[0]
+    name_col = df.columns[1]
+
+    for doc_name, cfg in DOC_CONFIG.items():
+        exp_col = cfg["expiry"]
+        if exp_col not in df.columns:
+            continue
+
+        for _, row in df.iterrows():
+            val = row.get(exp_col)
+            if pd.isna(val):
+                continue
+            try:
+                expiry = pd.to_datetime(val).normalize()
+            except Exception:
+                continue
+
+            due = expiry - pd.Timedelta(days=advance_days)
+            if due < today or due > cutoff:
+                continue
+
+            day_left = (expiry - today).days
+            checked = day_left <= 30
+
+            rows.append({
+                "Status":       "☑" if checked else "☐",
+                "Serial No.":   None,
+                "Entity":       entity,
+                "Expiry Type":  doc_name,
+                "Vehicle No":   row.get(veh_col, ""),
+                "Vehicle Name": row.get(name_col, ""),
+                "Expiry Date":  expiry,
+                "Due Date":     due,
+                "Day Left":     f"{day_left} days",
+                "_sort_due":    due,
+            })
+
+    if not rows:
+        return pd.DataFrame(columns=[
+            "Status", "Serial No.", "Entity", "Expiry Type",
+            "Vehicle No", "Vehicle Name", "Expiry Date", "Due Date", "Day Left",
+        ])
+
+    out = pd.DataFrame(rows).sort_values("_sort_due").reset_index(drop=True)
+    out["Serial No."] = range(1, len(out) + 1)
+    out["Expiry Date"] = out["Expiry Date"].dt.strftime("%m/%d/%Y")
+    out["Due Date"]    = out["Due Date"].dt.strftime("%m/%d/%Y")
+    return out.drop(columns="_sort_due")
+
+
+def build_merged_monthly_expiry_report(dfs_by_entity, months_ahead=12,
+                                       advance_days=DUE_DATE_ADVANCE_DAYS):
+    """
+    dfs_by_entity : dict[str, DataFrame]  ->  {"SWPE": df_swpe, "SWIN": df_swin}
+    Returns a single merged DataFrame (both entities), sorted by Due Date,
+    with a continuous Serial No.
+    """
+    parts = []
+    for ent, df in dfs_by_entity.items():
+        if df is None or df.empty:
+            continue
+        part = build_monthly_expiry_report(
+            df, ent,
+            months_ahead=months_ahead,
+            advance_days=advance_days,
+        )
+        if not part.empty:
+            parts.append(part)
+
+    if not parts:
+        return pd.DataFrame(columns=[
+            "Status", "Serial No.", "Entity", "Expiry Type",
+            "Vehicle No", "Vehicle Name", "Expiry Date", "Due Date", "Day Left",
+        ])
+
+    merged = pd.concat(parts, ignore_index=True)
+
+    merged["_sort_due"] = pd.to_datetime(merged["Due Date"], format="%m/%d/%Y")
+    merged = merged.sort_values(["_sort_due", "Entity", "Vehicle No"]) \
+                   .reset_index(drop=True)
+    merged["Serial No."] = range(1, len(merged) + 1)
+    return merged.drop(columns="_sort_due")
+
+
+def to_excel_bytes(df, sheet_name="Monthly Expiry"):
+    """Serialize a DataFrame to .xlsx bytes with a styled header + auto-width."""
+    from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
+    from openpyxl.utils import get_column_letter as _gcl
+
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        df.to_excel(writer, index=False, sheet_name=sheet_name, startrow=1)
+        ws = writer.sheets[sheet_name]
+
+        # Title row
+        title = f"Vehicle Compliance Report – {pd.Timestamp.today().strftime('%b %Y')}"
+        ws.merge_cells(start_row=1, start_column=1,
+                       end_row=1, end_column=len(df.columns))
+        tcell = ws.cell(row=1, column=1, value=title)
+        tcell.font = Font(bold=True, size=14)
+        tcell.alignment = Alignment(horizontal="center", vertical="center")
+        ws.row_dimensions[1].height = 28
+
+        # Header styling
+        header_fill = PatternFill("solid", fgColor="D9E1F2")
+        thin = Side(style="thin", color="B0B0B0")
+        border = Border(left=thin, right=thin, top=thin, bottom=thin)
+        for c_idx, col_name in enumerate(df.columns, start=1):
+            cell = ws.cell(row=2, column=c_idx, value=col_name)
+            cell.font = Font(bold=True, size=11)
+            cell.fill = header_fill
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.border = border
+
+        # Body borders + center alignment
+        for r in range(3, 3 + len(df)):
+            for c in range(1, len(df.columns) + 1):
+                ws.cell(row=r, column=c).border = border
+                ws.cell(row=r, column=c).alignment = Alignment(
+                    horizontal="center", vertical="center")
+
+        # Auto column width
+        for c_idx, col_name in enumerate(df.columns, start=1):
+            max_len = max(
+                [len(str(col_name))] +
+                [len(str(v)) for v in df[col_name].astype(str).values]
+            )
+            ws.column_dimensions[_gcl(c_idx)].width = min(max_len + 4, 42)
+
+    buf.seek(0)
+    return buf.getvalue()
+
+
 @st.cache_data(ttl=3600)
 def render_count_up_metric(label, value):
     metric_id = f"metric_{abs(hash(label))}_{value}"
@@ -995,7 +1140,6 @@ with st.sidebar:
         st.error(f"❌ Sheet '{entity}' not found in file.")
         st.stop()
 
-    # REMOVED artificial time.sleep here for speed
     df_all     = load_sheet(real_sheet)
     hyperlinks = load_hyperlinks(real_sheet)
 
@@ -1286,7 +1430,6 @@ if st.session_state.dialog_open and st.session_state.dialog_vehicle is not None:
 
     vehicle = match_rows.iloc[0]
 
-    # OPTIMIZATION: Calculate row directly instead of re-reading the whole Excel file
     try:
         excel_row = match_rows.index[0] + 2
     except Exception:
@@ -1418,34 +1561,146 @@ if total_v > 0 and active_v == total_v:
 
 
 # ==================================================
-# ADMIN QUERY VIEWER (PASSWORD PROTECTED)
+# ADMIN QUERY VIEWER (PASSWORD PROTECTED) + MONTHLY EXPIRY REPORT
 # ==================================================
 st.markdown("<div style='height:20px'></div>", unsafe_allow_html=True)
 st.divider()
 
 with st.expander("🔒 Admin View: Submitted Queries", expanded=False):
     admin_password = st.text_input("Enter Admin Password", type="password", key="admin_pw")
-    
-    if admin_password == "admin123": # <--- CHANGE THIS PASSWORD
+
+    if admin_password == "admin123":  # <--- CHANGE THIS PASSWORD
         st.success("✅ Access Granted")
-        
+
+        # ---------- Queries viewer ----------
+        st.markdown("#### 📬 Submitted Queries")
         if os.path.exists(QUERY_FILE):
             df_queries = pd.read_csv(QUERY_FILE)
             if not df_queries.empty:
                 st.dataframe(df_queries, use_container_width=True, hide_index=True)
-                
-                csv_data = df_queries.to_csv(index=False).encode('utf-8')
+
+                csv_data = df_queries.to_csv(index=False).encode("utf-8")
                 st.download_button(
                     label="📥 Download Queries as CSV",
                     data=csv_data,
-                    file_name='fleet_queries.csv',
-                    mime='text/csv',
+                    file_name="fleet_queries.csv",
+                    mime="text/csv",
                 )
             else:
                 st.info("No queries have been submitted yet.")
         else:
             st.info("No queries have been submitted yet.")
-            
+
+        st.divider()
+
+        # ---------- NEW: Merged Monthly Expiry Report (SWPE + SWIN) ----------
+        st.markdown("#### 📊 Download Monthly Expiry Report (SWPE + SWIN)")
+
+        rc1, rc2 = st.columns([1, 1])
+        with rc1:
+            months_ahead = st.number_input(
+                "Months Ahead",
+                min_value=1, max_value=24, value=12, step=1,
+                key="report_months",
+            )
+        with rc2:
+            advance_days = st.number_input(
+                "Advance (days before expiry)",
+                min_value=0, max_value=60,
+                value=DUE_DATE_ADVANCE_DAYS, step=1,
+                key="report_advance",
+            )
+
+        # Load both entity sheets (cached, so cost is ~0)
+        dfs_by_entity = {}
+        missing_entities = []
+
+        for ent in ("SWPE", "SWIN"):
+            resolved = None
+            for cand in COMPLIANCE_SHEETS_ATTEMPT[ent]:
+                for s in actual_sheets:
+                    if s.strip().upper() == cand.strip().upper():
+                        resolved = s
+                        break
+                if resolved:
+                    break
+
+            if resolved is None:
+                missing_entities.append(ent)
+                continue
+
+            dfs_by_entity[ent] = load_sheet(resolved)
+
+        if missing_entities:
+            st.warning(
+                f"⚠️ Sheet not found for: {', '.join(missing_entities)} — "
+                f"those rows will be excluded from the report."
+            )
+
+        if not dfs_by_entity:
+            st.error("❌ Could not load either SWPE or SWIN sheet.")
+        else:
+            report_df = build_merged_monthly_expiry_report(
+                dfs_by_entity,
+                months_ahead=int(months_ahead),
+                advance_days=int(advance_days),
+            )
+
+            if report_df.empty:
+                st.info("No documents due in the selected window.")
+            else:
+                swpe_n = int((report_df["Entity"] == "SWPE").sum())
+                swin_n = int((report_df["Entity"] == "SWIN").sum())
+                st.markdown(
+                    f"**{len(report_df)} total document(s)** — "
+                    f"SWPE: `{swpe_n}` · SWIN: `{swin_n}`"
+                )
+
+                # Per-month preview
+                preview = report_df.copy()
+                preview["_Month"] = pd.to_datetime(
+                    preview["Due Date"], format="%m/%d/%Y"
+                ).dt.strftime("%B %Y")
+
+                for mname in preview["_Month"].unique():
+                    sub = preview[preview["_Month"] == mname].drop(columns="_Month")
+                    n_swpe = int((sub["Entity"] == "SWPE").sum())
+                    n_swin = int((sub["Entity"] == "SWIN").sum())
+                    st.markdown(
+                        f"**{mname}** — {len(sub)} document(s) "
+                        f"(SWPE: {n_swpe} · SWIN: {n_swin})"
+                    )
+                    st.dataframe(
+                        sub,
+                        use_container_width=True,
+                        hide_index=True,
+                        height=min(38 * (len(sub) + 1) + 10, 380),
+                    )
+
+                st.markdown("<div style='height:12px'></div>", unsafe_allow_html=True)
+
+                # Download: single merged .xlsx
+                excel_bytes = to_excel_bytes(
+                    report_df,
+                    sheet_name="Monthly Expiry",
+                )
+                fname = (
+                    f"Fleet_Monthly_Expiry_Report_SWPE_SWIN_"
+                    f"{pd.Timestamp.today().strftime('%Y-%m')}.xlsx"
+                )
+                st.download_button(
+                    label="📥 Download Merged Monthly Expiry Report (.xlsx)",
+                    data=excel_bytes,
+                    file_name=fname,
+                    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                    use_container_width=True,
+                )
+                st.caption(
+                    f"Report generated on "
+                    f"{pd.Timestamp.now().strftime('%d %b %Y, %I:%M %p')} · "
+                    f"{len(report_df)} rows · Merged: SWPE + SWIN"
+                )
+
     elif admin_password:
         st.error("❌ Incorrect Password")
 
