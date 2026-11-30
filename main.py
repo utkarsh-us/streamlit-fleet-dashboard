@@ -470,7 +470,7 @@ def show_query_dialog():
         with col4:
             vehicle_no = st.text_input("Vehicle Number (Optional)")
         description = st.text_area("Describe the Issue", height=100)
-        submitted = st.form_submit_button("📨 Submit Query", use_container_width=True, type="primary")
+        submitted = st.form_submit_button("📨 Submit Query", width="stretch", type="primary")
         if submitted:
             if not name or not description:
                 st.error("⚠️ Please provide your Name and a Description.")
@@ -498,7 +498,7 @@ def show_admin_portal():
         if os.path.exists(QUERY_FILE):
             df_queries = pd.read_csv(QUERY_FILE)
             if not df_queries.empty:
-                st.dataframe(df_queries, use_container_width=True, hide_index=True)
+                st.dataframe(df_queries, width="stretch", hide_index=True)
                 csv_data = df_queries.to_csv(index=False).encode("utf-8")
                 st.download_button("📥 Download Queries", data=csv_data, file_name="fleet_queries.csv", mime="text/csv")
             else: st.info("No queries have been submitted yet.")
@@ -523,7 +523,7 @@ def show_admin_portal():
             if not report_df.empty:
                 excel_bytes = to_excel_bytes(report_df, sheet_name="Monthly Expiry")
                 fname = f"Fleet_Monthly_Expiry_Report_{pd.Timestamp.today().strftime('%Y-%m')}.xlsx"
-                st.download_button("📥 Download Merged Report (.xlsx)", data=excel_bytes, file_name=fname, mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", use_container_width=True, type="primary")
+                st.download_button("📥 Download Merged Report (.xlsx)", data=excel_bytes, file_name=fname, mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch", type="primary")
                 st.caption(f"Total rows: {len(report_df)}")
             else: st.info("No documents due in the selected window.")
         else: st.error("❌ Could not load sheets.")
@@ -640,6 +640,54 @@ def build_monthly_summary(df, months_ahead=12, advance_days=DUE_DATE_ADVANCE_DAY
                 "Due Date": due,
                 "Days Until Due": days_left,
             })
+    return [summary[k] for k in sorted(summary.keys())]
+
+def build_monthly_summary_multi(dfs_by_entity, months_ahead=12, advance_days=DUE_DATE_ADVANCE_DAYS):
+    """Build a monthly summary that merges data from multiple entities (SWPE + SWIN)."""
+    today = pd.Timestamp.today().normalize()
+    cutoff = today + pd.DateOffset(months=months_ahead)
+    summary = {}
+    for ent, df in dfs_by_entity.items():
+        if df is None or df.empty:
+            continue
+        veh_col, name_col = df.columns[0], df.columns[1]
+        for doc_name, cfg in DOC_CONFIG.items():
+            col = cfg["expiry"]
+            if col not in df.columns:
+                continue
+            for _, row in df.iterrows():
+                val = row.get(col)
+                if pd.isna(val):
+                    continue
+                try:
+                    expiry = pd.to_datetime(val)
+                except Exception:
+                    continue
+                due = expiry - pd.Timedelta(days=advance_days)
+                if due < today or due > cutoff:
+                    continue
+                key = (due.year, due.month)
+                if key not in summary:
+                    summary[key] = {
+                        "year": due.year, "month": due.month,
+                        "month_name": due.strftime("%B %Y"),
+                        "total": 0, "docs": {}, "days_left_min": None,
+                        "items": [],
+                    }
+                summary[key]["total"] += 1
+                summary[key]["docs"][doc_name] = summary[key]["docs"].get(doc_name, 0) + 1
+                days_left = (due - today).days
+                if summary[key]["days_left_min"] is None or days_left < summary[key]["days_left_min"]:
+                    summary[key]["days_left_min"] = days_left
+                summary[key]["items"].append({
+                    "Entity": ent,
+                    "Vehicle No": row.get(veh_col, ""),
+                    "Vehicle Name": row.get(name_col, ""),
+                    "Document": doc_name,
+                    "Expiry Date": expiry,
+                    "Due Date": due,
+                    "Days Until Due": days_left,
+                })
     return [summary[k] for k in sorted(summary.keys())]
 
 def build_monthly_expiry_report(df, entity, months_ahead=12, advance_days=DUE_DATE_ADVANCE_DAYS):
@@ -826,61 +874,127 @@ if st.session_state.active_page == "Monthly Breakdown":
     </div>
     """, unsafe_allow_html=True)
 
-    # Entity Toggle for Monthly Breakdown
-    entity_monthly = st.radio("Entity", ["SWPE", "SWIN"], horizontal=True, label_visibility="collapsed", key="entity_monthly")
+    # Entity Toggle for Monthly Breakdown (now includes "Both")
+    entity_monthly = st.radio(
+        "Entity", ["SWPE", "SWIN", "Both"],
+        horizontal=True, label_visibility="collapsed", key="entity_monthly"
+    )
 
-    # Load sheet
-    real_sheet = None
-    for candidate in COMPLIANCE_SHEETS_ATTEMPT[entity_monthly]:
-        for s in actual_sheets:
-            if s.strip().upper() == candidate.strip().upper():
-                real_sheet = s; break
-        if real_sheet: break
+    # ---- Resolve and load sheet(s) ----
+    def _resolve_sheet(ent):
+        for candidate in COMPLIANCE_SHEETS_ATTEMPT[ent]:
+            for s in actual_sheets:
+                if s.strip().upper() == candidate.strip().upper():
+                    return s
+        return None
 
-    if real_sheet:
-        df_all = load_sheet(real_sheet)
-        if df_all is not None:
-            st.markdown("<p style='color:#6b7280; font-size:13px; margin-top:16px; margin-bottom:16px;'>Due date = Expiry Date − 10 days · Click any month to see the vehicle list</p>", unsafe_allow_html=True)
-            monthly = build_monthly_summary(df_all, months_ahead=12, advance_days=DUE_DATE_ADVANCE_DAYS)
+    dfs_by_entity = {}
+    if entity_monthly == "Both":
+        for ent in ("SWPE", "SWIN"):
+            real = _resolve_sheet(ent)
+            if real:
+                d = load_sheet(real)
+                if d is not None:
+                    dfs_by_entity[ent] = d
+    else:
+        real = _resolve_sheet(entity_monthly)
+        if real:
+            d = load_sheet(real)
+            if d is not None:
+                dfs_by_entity[entity_monthly] = d
 
-            if not monthly:
-                st.info("No documents due in the next 12 months.")
-            else:
-                cols = st.columns(3)
-                for i, item in enumerate(monthly):
-                    with cols[i % 3]:
-                        days = item["days_left_min"] if item["days_left_min"] is not None else 999
-                        if days < 0: icon_char = "🔴"
-                        elif days <= 30: icon_char = "🟡"
-                        else: icon_char = "🟢"
-                        pills_text = " · ".join(f"{count} {doc}" for doc, count in item["docs"].items())
-                        btn_label = f"{icon_char}  {item['month_name']}   ({item['total']})\n{pills_text}"
-                        
-                        if st.button(btn_label, key=f"month_{item['year']}_{item['month']}", use_container_width=True):
-                            st.session_state.selected_month = (item["year"], item["month"])
+    if not dfs_by_entity:
+        st.error("❌ Could not load data. Ensure Excel file is not open elsewhere.")
+    else:
+        st.markdown(
+            "<p style='color:#6b7280; font-size:13px; margin-top:16px; margin-bottom:16px;'>"
+            "Due date = Expiry Date − 10 days · Click any month to see the vehicle list</p>",
+            unsafe_allow_html=True,
+        )
+
+        monthly = build_monthly_summary_multi(
+            dfs_by_entity, months_ahead=12, advance_days=DUE_DATE_ADVANCE_DAYS
+        )
+
+        if not monthly:
+            st.info("No documents due in the next 12 months.")
+        else:
+            cols = st.columns(3)
+            for i, item in enumerate(monthly):
+                with cols[i % 3]:
+                    days = item["days_left_min"] if item["days_left_min"] is not None else 999
+                    if days < 0:
+                        icon_char = "🔴"
+                    elif days <= 30:
+                        icon_char = "🟡"
+                    else:
+                        icon_char = "🟢"
+                    pills_text = " · ".join(
+                        f"{count} {doc}" for doc, count in item["docs"].items()
+                    )
+                    btn_label = (
+                        f"{icon_char}  {item['month_name']}   ({item['total']})\n{pills_text}"
+                    )
+
+                    if st.button(
+                        btn_label,
+                        key=f"month_{item['year']}_{item['month']}",
+                        width="stretch",
+                    ):
+                        st.session_state.selected_month = (item["year"], item["month"])
+                        st.rerun()
+
+            if st.session_state.get("selected_month") is not None:
+                sel_year, sel_month = st.session_state.selected_month
+                sel_data = next(
+                    (m for m in monthly if m["year"] == sel_year and m["month"] == sel_month),
+                    None,
+                )
+                if sel_data:
+                    st.markdown("<div style='height:16px'></div>", unsafe_allow_html=True)
+                    st.markdown(
+                        f'<div style="display:flex;align-items:center;gap:10px;font-size:20px;'
+                        f'font-weight:600;color:#111827;">{icon("file-text", "slate", 20)}'
+                        f'<span>Vehicles due in {sel_data["month_name"]}</span></div>',
+                        unsafe_allow_html=True,
+                    )
+                    colA, colB = st.columns([4, 1])
+                    with colB:
+                        if st.button("✖  Close", key="close_month", width="stretch"):
+                            st.session_state.selected_month = None
                             st.rerun()
 
-                if st.session_state.get("selected_month") is not None:
-                    sel_year, sel_month = st.session_state.selected_month
-                    sel_data = next((m for m in monthly if m["year"] == sel_year and m["month"] == sel_month), None)
-                    if sel_data:
-                        st.markdown("<div style='height:16px'></div>", unsafe_allow_html=True)
-                        st.markdown(
-                            f'<div style="display:flex;align-items:center;gap:10px;font-size:20px;font-weight:600;color:#111827;">{icon("file-text", "slate", 20)}<span>Vehicles due in {sel_data["month_name"]}</span></div>',
-                            unsafe_allow_html=True,
+                    items_df = pd.DataFrame(sel_data["items"])
+                    if not items_df.empty:
+                        items_df["Expiry Date"] = pd.to_datetime(
+                            items_df["Expiry Date"]
+                        ).dt.strftime("%d-%b-%Y")
+                        items_df["Due Date"] = pd.to_datetime(
+                            items_df["Due Date"]
+                        ).dt.strftime("%d-%b-%Y")
+
+                        # Show Entity column only when "Both" is selected
+                        if entity_monthly == "Both":
+                            items_df = items_df[
+                                ["Entity", "Vehicle No", "Vehicle Name", "Document",
+                                 "Expiry Date", "Due Date", "Days Until Due"]
+                            ]
+                        else:
+                            items_df = items_df[
+                                ["Vehicle No", "Vehicle Name", "Document",
+                                 "Expiry Date", "Due Date", "Days Until Due"]
+                            ]
+
+                        st.dataframe(
+                            items_df,
+                            width="stretch",
+                            hide_index=True,
+                            column_config={
+                                "Days Until Due": st.column_config.NumberColumn(
+                                    "Days Until Due", format="%d"
+                                )
+                            },
                         )
-                        colA, colB = st.columns([4, 1])
-                        with colB:
-                            if st.button("✖  Close", key="close_month", use_container_width=True):
-                                st.session_state.selected_month = None
-                                st.rerun()
-                        items_df = pd.DataFrame(sel_data["items"])
-                        if not items_df.empty:
-                            items_df["Expiry Date"] = pd.to_datetime(items_df["Expiry Date"]).dt.strftime("%d-%b-%Y")
-                            items_df["Due Date"]    = pd.to_datetime(items_df["Due Date"]).dt.strftime("%d-%b-%Y")
-                            items_df = items_df[["Vehicle No", "Vehicle Name", "Document", "Expiry Date", "Due Date", "Days Until Due"]]
-                            st.dataframe(items_df, use_container_width=True, hide_index=True,
-                                         column_config={"Days Until Due": st.column_config.NumberColumn("Days Until Due", format="%d")})
 
 else:
     # ==========================================
@@ -1024,7 +1138,7 @@ else:
             c1, c2, c3, c4, c5, c6 = st.columns([1, 2, 3, 2, 1, 1.5])
             
             with c1:
-                if st.button("View", key=f"view_{i}", use_container_width=True):
+                if st.button("View", key=f"view_{i}", width="stretch"):
                     st.session_state.dialog_vehicle = row[VEH_COL]
                     st.session_state.dialog_open = True
                     st.session_state.admin_trigger = False
@@ -1111,17 +1225,17 @@ if st.session_state.dialog_open and st.session_state.dialog_vehicle is not None 
         rc_url = get_doc_url("RC", RC_COLUMN_LETTER, hyperlinks, excel_row, vehicle, VEH_COL, real_sheet)
         cols = st.columns(3)
         with cols[0]:
-            if rc_url: st.link_button("📋 RC", rc_url, use_container_width=True)
-            else: st.button("❌ RC", disabled=True, use_container_width=True)
+            if rc_url: st.link_button("📋 RC", rc_url, width="stretch")
+            else: st.button("❌ RC", disabled=True, width="stretch")
                 
         for idx, (doc_name, doc_cfg) in enumerate(DOC_CONFIG.items()):
             doc_url = get_doc_url(doc_name, doc_cfg["col"], hyperlinks, excel_row, vehicle, VEH_COL, real_sheet)
             with cols[(idx+1)%3]:
-                if doc_url: st.link_button(f"📄 {doc_name}", doc_url, use_container_width=True)
-                else: st.button(f"❌ {doc_name}", disabled=True, use_container_width=True)
+                if doc_url: st.link_button(f"📄 {doc_name}", doc_url, width="stretch")
+                else: st.button(f"❌ {doc_name}", disabled=True, width="stretch")
 
         st.markdown("<div style='height:20px'></div>", unsafe_allow_html=True)
-        if st.button("Close Panel", use_container_width=True):
+        if st.button("Close Panel", width="stretch"):
             st.session_state.dialog_open = False
             st.session_state.dialog_vehicle = None
             st.rerun()
