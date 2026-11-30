@@ -8,7 +8,6 @@ import datetime
 import warnings
 import base64
 import csv
-import streamlit.components.v1 as components
 from pathlib import Path
 import openpyxl
 from openpyxl.utils import get_column_letter
@@ -110,7 +109,8 @@ section[data-testid="stSidebar"] { display: none !important; }
 div[class*="st-key-hidden_admin_btn"],
 div[class*="st-key-hidden_home_btn"],
 div[class*="st-key-hidden_dash_btn"],
-div[class*="st-key-hidden_monthly_btn"] {
+div[class*="st-key-hidden_monthly_btn"],
+div[class*="st-key-hidden_iframe_container"] {
     display: none !important;
     height: 0 !important;
     margin: 0 !important;
@@ -189,10 +189,11 @@ div[class*="st-key-hidden_monthly_btn"] {
     background: #f9fafb;
     color: #111827;
 }
+/* EXACT LOGO COLORS (Orange & Blue) */
 .nav-tab-btn.active {
-    background: #e6f4ea;
-    color: #065f46;
-    border: 1px solid #e6f4ea;
+    background: #FFF7ED !important; /* Soft Orange */
+    color: #F27E20 !important;      /* Logo Orange */
+    border: 1px solid #FFEDD5 !important; 
 }
 
 .nav-right {
@@ -243,14 +244,14 @@ div[class*="st-key-hidden_monthly_btn"] {
 }
 .agent-status {
     font-size: 13px;
-    color: #059669;
-    background: #ecfdf5;
+    color: #1074B1; /* Logo Blue */
+    background: #F0F9FF; /* Very soft blue */
     padding: 4px 12px;
     border-radius: 100px;
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    border: 1px solid #d1fae5;
+    border: 1px solid #BAE6FD;
 }
 
 /* ============ KPI CARDS ============ */
@@ -432,8 +433,10 @@ def icon(name, color="slate", size=16):
     }
     path = paths.get(name, paths["file"])
     colors = {
-        "blue": "#3b82f6", "green": "#10b981", "yellow": "#f59e0b",
-        "red": "#ef4444", "slate": "#6b7280", "white": "#ffffff", "dark-green": "#065f46"
+        "blue": "#1074B1",   # Logo Blue
+        "orange": "#F27E20", # Logo Orange
+        "green": "#10b981", "yellow": "#f59e0b",
+        "red": "#ef4444", "slate": "#6b7280", "white": "#ffffff"
     }
     c = colors.get(color, "#6b7280")
     return f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="{size}" height="{size}" fill="none" stroke="{c}" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">{path}</svg>'
@@ -503,30 +506,6 @@ def show_admin_portal():
                 st.download_button("📥 Download Queries", data=csv_data, file_name="fleet_queries.csv", mime="text/csv")
             else: st.info("No queries have been submitted yet.")
         else: st.info("No queries have been submitted yet.")
-        st.divider()
-        st.markdown("#### 📊 Monthly Expiry Report")
-        rc1, rc2 = st.columns([1, 1])
-        with rc1: months_ahead = st.number_input("Months Ahead", min_value=1, max_value=24, value=12)
-        with rc2: advance_days = st.number_input("Advance (days)", min_value=0, max_value=60, value=DUE_DATE_ADVANCE_DAYS)
-        dfs_by_entity = {}
-        actual_sheets = get_actual_sheets()
-        for ent in ("SWPE", "SWIN"):
-            resolved = None
-            for cand in COMPLIANCE_SHEETS_ATTEMPT[ent]:
-                for s in actual_sheets:
-                    if s.strip().upper() == cand.strip().upper():
-                        resolved = s; break
-                if resolved: break
-            if resolved: dfs_by_entity[ent] = load_sheet(resolved)
-        if dfs_by_entity:
-            report_df = build_merged_monthly_expiry_report(dfs_by_entity, months_ahead=int(months_ahead), advance_days=int(advance_days))
-            if not report_df.empty:
-                excel_bytes = to_excel_bytes(report_df, sheet_name="Monthly Expiry")
-                fname = f"Fleet_Monthly_Expiry_Report_{pd.Timestamp.today().strftime('%Y-%m')}.xlsx"
-                st.download_button("📥 Download Merged Report (.xlsx)", data=excel_bytes, file_name=fname, mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", width="stretch", type="primary")
-                st.caption(f"Total rows: {len(report_df)}")
-            else: st.info("No documents due in the selected window.")
-        else: st.error("❌ Could not load sheets.")
     elif admin_password: st.error("❌ Incorrect Password")
 
 
@@ -690,78 +669,6 @@ def build_monthly_summary_multi(dfs_by_entity, months_ahead=12, advance_days=DUE
                 })
     return [summary[k] for k in sorted(summary.keys())]
 
-def build_monthly_expiry_report(df, entity, months_ahead=12, advance_days=DUE_DATE_ADVANCE_DAYS):
-    today = pd.Timestamp.today().normalize()
-    cutoff = today + pd.DateOffset(months=months_ahead)
-    rows = []
-    veh_col, name_col = df.columns[0], df.columns[1]
-    for doc_name, cfg in DOC_CONFIG.items():
-        exp_col = cfg["expiry"]
-        if exp_col not in df.columns: continue
-        for _, row in df.iterrows():
-            val = row.get(exp_col)
-            if pd.isna(val): continue
-            try: expiry = pd.to_datetime(val).normalize()
-            except Exception: continue
-            due = expiry - pd.Timedelta(days=advance_days)
-            if due < today or due > cutoff: continue
-            day_left = (expiry - today).days
-            checked = day_left <= 30
-            rows.append({
-                "Status": "☑" if checked else "☐", "Serial No.": None, "Entity": entity,
-                "Expiry Type": doc_name, "Vehicle No": row.get(veh_col, ""),
-                "Vehicle Name": row.get(name_col, ""), "Expiry Date": expiry,
-                "Due Date": due, "Day Left": f"{day_left} days", "_sort_due": due,
-            })
-    if not rows: return pd.DataFrame()
-    out = pd.DataFrame(rows).sort_values("_sort_due").reset_index(drop=True)
-    out["Serial No."] = range(1, len(out) + 1)
-    out["Expiry Date"] = out["Expiry Date"].dt.strftime("%m/%d/%Y")
-    out["Due Date"] = out["Due Date"].dt.strftime("%m/%d/%Y")
-    return out.drop(columns="_sort_due")
-
-def build_merged_monthly_expiry_report(dfs_by_entity, months_ahead=12, advance_days=DUE_DATE_ADVANCE_DAYS):
-    parts = []
-    for ent, df in dfs_by_entity.items():
-        if df is not None and not df.empty:
-            part = build_monthly_expiry_report(df, ent, months_ahead, advance_days)
-            if not part.empty: parts.append(part)
-    if not parts: return pd.DataFrame()
-    merged = pd.concat(parts, ignore_index=True)
-    merged["_sort_due"] = pd.to_datetime(merged["Due Date"], format="%m/%d/%Y")
-    merged = merged.sort_values(["_sort_due", "Entity", "Vehicle No"]).reset_index(drop=True)
-    merged["Serial No."] = range(1, len(merged) + 1)
-    return merged.drop(columns="_sort_due")
-
-def to_excel_bytes(df, sheet_name="Monthly Expiry"):
-    from openpyxl.styles import Font, Alignment, PatternFill, Border, Side
-    from openpyxl.utils import get_column_letter as _gcl
-    buf = io.BytesIO()
-    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
-        df.to_excel(writer, index=False, sheet_name=sheet_name, startrow=1)
-        ws = writer.sheets[sheet_name]
-        ws.merge_cells(start_row=1, start_column=1, end_row=1, end_column=len(df.columns))
-        tcell = ws.cell(row=1, column=1, value=f"Vehicle Compliance Report – {pd.Timestamp.today().strftime('%b %Y')}")
-        tcell.font = Font(bold=True, size=14)
-        tcell.alignment = Alignment(horizontal="center", vertical="center")
-        ws.row_dimensions[1].height = 28
-        header_fill = PatternFill("solid", fgColor="D9E1F2")
-        thin = Side(style="thin", color="B0B0B0")
-        border = Border(left=thin, right=thin, top=thin, bottom=thin)
-        for c_idx, col_name in enumerate(df.columns, start=1):
-            cell = ws.cell(row=2, column=c_idx, value=col_name)
-            cell.font = Font(bold=True, size=11); cell.fill = header_fill
-            cell.alignment = Alignment(horizontal="center", vertical="center"); cell.border = border
-        for r in range(3, 3 + len(df)):
-            for c in range(1, len(df.columns) + 1):
-                ws.cell(row=r, column=c).border = border
-                ws.cell(row=r, column=c).alignment = Alignment(horizontal="center", vertical="center")
-        for c_idx, col_name in enumerate(df.columns, start=1):
-            max_len = max([len(str(col_name))] + [len(str(v)) for v in df[col_name].astype(str).values])
-            ws.column_dimensions[_gcl(c_idx)].width = min(max_len + 4, 42)
-    buf.seek(0)
-    return buf.getvalue()
-
 
 # ==================================================
 # DATA LOADING & NAVBAR
@@ -774,8 +681,8 @@ logo_html = f'<img src="data:{LOGO_MIME};base64,{LOGO_B64}" class="nav-logo">' i
 is_dash = "active" if st.session_state.active_page == "Dashboard" else ""
 is_monthly = "active" if st.session_state.active_page == "Monthly Breakdown" else ""
 
-icon_dash_color = "dark-green" if is_dash else "slate"
-icon_monthly_color = "dark-green" if is_monthly else "slate"
+icon_dash_color = "orange" if is_dash else "slate"
+icon_monthly_color = "orange" if is_monthly else "slate"
 
 # CSS/HTML Fix: Removing all leading spaces to prevent Streamlit from rendering it as a code block
 navbar_html = f"""<div class="top-navbar">
@@ -801,56 +708,63 @@ navbar_html = f"""<div class="top-navbar">
 </div>"""
 st.markdown(navbar_html, unsafe_allow_html=True)
 
-# JS to trigger the hidden buttons
-components.html("""
-<script>
-    setTimeout(function() {
-        const btnAdmin = window.parent.document.getElementById('nav-admin-trigger');
-        if (btnAdmin) btnAdmin.addEventListener('click', () => {
-            for (let b of window.parent.document.querySelectorAll('button')) {
-                if (b.innerText.includes('TriggerAdmin')) { b.click(); break; }
-            }
-        });
-        
-        const btnHome = window.parent.document.getElementById('nav-home-trigger');
-        if (btnHome) btnHome.addEventListener('click', () => {
-            for (let b of window.parent.document.querySelectorAll('button')) {
-                if (b.innerText.includes('TriggerHome')) { b.click(); break; }
-            }
-        });
+# JS to trigger the hidden buttons (Fixed for modern Streamlit)
+with st.container(key="hidden_iframe_container"):
+    st.iframe("""
+    <script>
+        setTimeout(function() {
+            const btnAdmin = window.parent.document.getElementById('nav-admin-trigger');
+            if (btnAdmin) btnAdmin.addEventListener('click', () => {
+                for (let b of window.parent.document.querySelectorAll('button')) {
+                    if (b.innerText.includes('TriggerAdmin')) { b.click(); break; }
+                }
+            });
+            
+            const btnHome = window.parent.document.getElementById('nav-home-trigger');
+            if (btnHome) btnHome.addEventListener('click', () => {
+                for (let b of window.parent.document.querySelectorAll('button')) {
+                    if (b.innerText.includes('TriggerHome')) { b.click(); break; }
+                }
+            });
 
-        const btnDash = window.parent.document.getElementById('nav-dash-trigger');
-        if (btnDash) btnDash.addEventListener('click', () => {
-            for (let b of window.parent.document.querySelectorAll('button')) {
-                if (b.innerText.includes('TriggerDash')) { b.click(); break; }
-            }
-        });
+            const btnDash = window.parent.document.getElementById('nav-dash-trigger');
+            if (btnDash) btnDash.addEventListener('click', () => {
+                for (let b of window.parent.document.querySelectorAll('button')) {
+                    if (b.innerText.includes('TriggerDash')) { b.click(); break; }
+                }
+            });
 
-        const btnMonthly = window.parent.document.getElementById('nav-monthly-trigger');
-        if (btnMonthly) btnMonthly.addEventListener('click', () => {
-            for (let b of window.parent.document.querySelectorAll('button')) {
-                if (b.innerText.includes('TriggerMonthly')) { b.click(); break; }
-            }
-        });
-    }, 500);
-</script>
-""", height=0)
+            const btnMonthly = window.parent.document.getElementById('nav-monthly-trigger');
+            if (btnMonthly) btnMonthly.addEventListener('click', () => {
+                for (let b of window.parent.document.querySelectorAll('button')) {
+                    if (b.innerText.includes('TriggerMonthly')) { b.click(); break; }
+                }
+            });
+        }, 500);
+    </script>
+    """, height=1)
 
-# Hidden triggers
+# Hidden triggers with state clearing
 if st.button("TriggerAdmin", key="hidden_admin_btn"):
     st.session_state.admin_trigger = True
     st.rerun()
 
 if st.button("TriggerHome", key="hidden_home_btn"):
     st.session_state.active_page = "Dashboard"
+    st.session_state.dialog_open = False
+    st.session_state.dialog_vehicle = None
     st.rerun()
 
 if st.button("TriggerDash", key="hidden_dash_btn"):
     st.session_state.active_page = "Dashboard"
+    st.session_state.dialog_open = False
+    st.session_state.dialog_vehicle = None
     st.rerun()
 
 if st.button("TriggerMonthly", key="hidden_monthly_btn"):
     st.session_state.active_page = "Monthly Breakdown"
+    st.session_state.dialog_open = False
+    st.session_state.dialog_vehicle = None
     st.rerun()
 
 if not st.session_state.dialog_open and st.session_state.admin_trigger:
@@ -867,7 +781,7 @@ if st.session_state.active_page == "Monthly Breakdown":
     <div class="page-header">
         <div>
             <h1 class="page-title">
-                {icon("calendar", "slate", 24)} Monthly Breakdown
+                {icon("calendar", "orange", 24)} Monthly Breakdown
             </h1>
             <p class="page-subtitle">Upcoming document expirations grouped by month</p>
         </div>
@@ -954,7 +868,7 @@ if st.session_state.active_page == "Monthly Breakdown":
                     st.markdown("<div style='height:16px'></div>", unsafe_allow_html=True)
                     st.markdown(
                         f'<div style="display:flex;align-items:center;gap:10px;font-size:20px;'
-                        f'font-weight:600;color:#111827;">{icon("file-text", "slate", 20)}'
+                        f'font-weight:600;color:#111827;">{icon("file-text", "blue", 20)}'
                         f'<span>Vehicles due in {sel_data["month_name"]}</span></div>',
                         unsafe_allow_html=True,
                     )
@@ -1006,88 +920,61 @@ else:
     <div class="page-header">
         <div>
             <h1 class="page-title">
-                {icon("truck", "slate", 24)} Dashboard Overview
+                {icon("truck", "blue", 24)} Dashboard Overview
             </h1>
             <p class="page-subtitle">Fleet compliance status as of {pd.Timestamp.today().strftime('%B %d, %Y')}</p>
         </div>
         <div class="agent-status">
-            {icon("check-circle", "green", 14)} System active
+            {icon("check-circle", "blue", 14)} System active
         </div>
     </div>
     """, unsafe_allow_html=True)
 
-    # Filter Section (MOVED BELOW KPIS - AWAITING DATA)
-    with st.container():
-        col_entity, col_doc, col_year, col_month, col_search = st.columns([1.5, 2, 1.5, 1.5, 3])
-        
-        with col_entity:
-            entity = st.radio("Entity", ["SWPE", "SWIN"], horizontal=True, label_visibility="collapsed")
+    # 1. Load Base Data
+    entity = st.session_state.get("entity_radio", "SWPE")
+    real_sheet = None
+    for candidate in COMPLIANCE_SHEETS_ATTEMPT[entity]:
+        for s in actual_sheets:
+            if s.strip().upper() == candidate.strip().upper():
+                real_sheet = s
+                break
+        if real_sheet: break
 
-        real_sheet = None
-        for candidate in COMPLIANCE_SHEETS_ATTEMPT[entity]:
-            for s in actual_sheets:
-                if s.strip().upper() == candidate.strip().upper():
-                    real_sheet = s
-                    break
-            if real_sheet: break
+    if real_sheet is None:
+        st.error(f"❌ Sheet '{entity}' not found in Excel file.")
+        st.stop()
 
-        if real_sheet is None:
-            st.error(f"❌ Sheet '{entity}' not found in Excel file.")
-            st.stop()
+    df_all = load_sheet(real_sheet)
+    hyperlinks = load_hyperlinks(real_sheet)
 
-        df_all = load_sheet(real_sheet)
-        hyperlinks = load_hyperlinks(real_sheet)
+    if df_all is None:
+        st.error("❌ Could not load data. Ensure Excel file is not open elsewhere.")
+        st.stop()
 
-        if df_all is None:
-            st.error("❌ Could not load data. Ensure Excel file is not open elsewhere.")
-            st.stop()
+    doc_type = st.session_state.get("doc_type_radio", "Insurance")
+    cfg = DOC_CONFIG[doc_type]
 
-        with col_doc:
-            doc_type = st.selectbox("Document Type", list(DOC_CONFIG.keys()), label_visibility="collapsed")
-            cfg = DOC_CONFIG[doc_type]
+    # 2. Process Data for KPIs (Baseline)
+    if cfg["expiry"] in df_all.columns:
+        df_all["_Expiry"] = pd.to_datetime(df_all[cfg["expiry"]], errors="coerce")
+        df_all["_DaysLeft"] = (df_all["_Expiry"] - pd.Timestamp.today()).dt.days
+    else:
+        df_all["_Expiry"] = pd.NaT
+        df_all["_DaysLeft"] = None
 
-        if cfg["expiry"] in df_all.columns:
-            df_all["_Expiry"] = pd.to_datetime(df_all[cfg["expiry"]], errors="coerce")
-            df_all["_DaysLeft"] = (df_all["_Expiry"] - pd.Timestamp.today()).dt.days
-        else:
-            df_all["_Expiry"] = pd.NaT
-            df_all["_DaysLeft"] = None
+    if df_all["_DaysLeft"].isna().all() and cfg["days"] in df_all.columns:
+        df_all["_DaysLeft"] = clean_days_left(df_all[cfg["days"]])
 
-        if df_all["_DaysLeft"].isna().all() and cfg["days"] in df_all.columns:
-            df_all["_DaysLeft"] = clean_days_left(df_all[cfg["days"]])
+    df_all["_DaysLeft"] = pd.to_numeric(df_all["_DaysLeft"], errors="coerce")
+    df_all["_Year"] = df_all["_Expiry"].dt.year
+    df_all["_Month"] = df_all["_Expiry"].dt.month
 
-        df_all["_DaysLeft"] = pd.to_numeric(df_all["_DaysLeft"], errors="coerce")
-        df_all["_Year"] = df_all["_Expiry"].dt.year
-        df_all["_Month"] = df_all["_Expiry"].dt.month
+    total_v = len(df_all)
+    active_v = int((df_all["_DaysLeft"] > 30).sum())
+    expiring_v = int(((df_all["_DaysLeft"] >= 0) & (df_all["_DaysLeft"] <= 30)).sum())
+    expired_v = int((df_all["_DaysLeft"] < 0).sum())
 
-        with col_year:
-            years = ["All Years"] + sorted(df_all["_Year"].dropna().unique().astype(int).tolist())
-            year_sel = st.selectbox("Year", years, label_visibility="collapsed")
-
-        with col_month:
-            month_names = {1:"January",2:"February",3:"March",4:"April",5:"May",6:"June",7:"July",8:"August",9:"September",10:"October",11:"November",12:"December"}
-            month_sel = st.selectbox("Month", ["All Months"] + list(month_names.values()), label_visibility="collapsed")
-        
-        with col_search:
-            search_query = st.text_input("Search", placeholder="🔎 Search vehicle no, name...", label_visibility="collapsed")
-
-    df_filtered = df_all.copy()
-    if year_sel != "All Years":
-        df_filtered = df_filtered[df_filtered["_Year"] == int(year_sel)]
-    if month_sel != "All Months":
-        m_num = [k for k, v in month_names.items() if v == month_sel][0]
-        df_filtered = df_filtered[df_filtered["_Month"] == m_num]
-    if search_query.strip():
-        q = search_query.strip().lower()
-        mask = df_filtered.apply(lambda row: q in " ".join(str(v).lower() for v in row.values if pd.notna(v)), axis=1)
-        df_filtered = df_filtered[mask]
-
-    # KPI Cards (NOW CALCULATED AFTER FILTERS)
-    total_v = len(df_filtered)
-    active_v = int((df_filtered["_DaysLeft"] > 30).sum())
-    expiring_v = int(((df_filtered["_DaysLeft"] >= 0) & (df_filtered["_DaysLeft"] <= 30)).sum())
-    expired_v = int((df_filtered["_DaysLeft"] < 0).sum())
-
+    # 3. Display KPI Cards
     st.markdown(f"""
     <div class="kpi-row">
         <div class="kpi-card">
@@ -1112,8 +999,40 @@ else:
     </div>
     """, unsafe_allow_html=True)
 
+    # 4. Filter Section (Now below KPIs)
+    with st.container():
+        col_entity, col_doc, col_year, col_month, col_search = st.columns([1.5, 2, 1.5, 1.5, 3])
+        
+        with col_entity:
+            entity = st.radio("Entity", ["SWPE", "SWIN"], horizontal=True, label_visibility="collapsed", key="entity_radio")
 
-    # Data Table
+        with col_doc:
+            doc_type = st.selectbox("Document Type", list(DOC_CONFIG.keys()), label_visibility="collapsed", key="doc_type_radio")
+
+        with col_year:
+            years = ["All Years"] + sorted(df_all["_Year"].dropna().unique().astype(int).tolist())
+            year_sel = st.selectbox("Year", years, label_visibility="collapsed", key="year_radio")
+
+        with col_month:
+            month_names = {1:"January",2:"February",3:"March",4:"April",5:"May",6:"June",7:"July",8:"August",9:"September",10:"October",11:"November",12:"December"}
+            month_sel = st.selectbox("Month", ["All Months"] + list(month_names.values()), label_visibility="collapsed", key="month_radio")
+        
+        with col_search:
+            search_query = st.text_input("Search", placeholder="🔎 Search vehicle no, name...", label_visibility="collapsed", key="search_input")
+
+    # 5. Apply Filters
+    df_filtered = df_all.copy()
+    if year_sel != "All Years":
+        df_filtered = df_filtered[df_filtered["_Year"] == int(year_sel)]
+    if month_sel != "All Months":
+        m_num = [k for k, v in month_names.items() if v == month_sel][0]
+        df_filtered = df_filtered[df_filtered["_Month"] == m_num]
+    if search_query.strip():
+        q = search_query.strip().lower()
+        mask = df_filtered.apply(lambda row: q in " ".join(str(v).lower() for v in row.values if pd.notna(v)), axis=1)
+        df_filtered = df_filtered[mask]
+
+    # 6. Data Table
     st.markdown(f"### {doc_type} Records")
 
     if len(df_filtered) == 0:
