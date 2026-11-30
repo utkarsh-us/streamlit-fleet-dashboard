@@ -8,7 +8,6 @@ import datetime
 import warnings
 import base64
 import csv
-import streamlit.components.v1 as components
 from pathlib import Path
 import openpyxl
 from openpyxl.utils import get_column_letter
@@ -801,8 +800,8 @@ navbar_html = f"""<div class="top-navbar">
 </div>"""
 st.markdown(navbar_html, unsafe_allow_html=True)
 
-# JS to trigger the hidden buttons
-components.html("""
+# JS to trigger the hidden buttons (Updated to use st.iframe)
+st.iframe(srcdoc="""
 <script>
     setTimeout(function() {
         const btnAdmin = window.parent.document.getElementById('nav-admin-trigger');
